@@ -3,7 +3,6 @@ pub mod config;
 pub mod filesystem;
 pub mod model;
 
-use chrono::Datelike;
 use clap::{CommandFactory, FromArgMatches};
 use config::{Cli, OutputFormat};
 use filesystem::RepairError;
@@ -12,6 +11,28 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+// chrono's local clock links CoreFoundation on macOS, adding ~0.7 ms to every launch.
+fn local_year() -> i32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: both calls only write the caller-owned, zeroed `tm`.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        assert!(
+            !unsafe { libc::localtime_r(&now, &mut tm) }.is_null(),
+            "local time is unavailable"
+        );
+        tm.tm_year + 1900
+    }
+    #[cfg(windows)]
+    {
+        let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+        // SAFETY: GetLocalTime only writes the caller-owned struct.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time) };
+        i32::from(time.wYear)
+    }
+}
 
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").replace("-rc.", "rc")
@@ -249,13 +270,23 @@ fn run_internal(
             .collect();
         paths.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let read = |path: &Path, shown: &str| {
-            let snapshot = filesystem::read(path, &settings.project_root)
-                .map_err(|e| (e.to_string(), Some(shown.to_owned())))?;
-            let mut content = analysis::inspect(&snapshot.bytes, &policy, shown);
+            let error = |e: io::Error| (e.to_string(), Some(shown.to_owned()));
+            let opened = filesystem::open(path).map_err(error)?;
+            let mut content = analysis::inspect(&opened.bytes, &policy, shown);
+            // Only repair candidates finish the guard and keep their bytes until written.
+            if !content
+                .diagnostic
+                .as_ref()
+                .is_some_and(|d| d.fixable || matches!(d.code.as_str(), "LMH001" | "LMH004"))
+            {
+                return Ok((None, content));
+            }
+            let snapshot =
+                filesystem::finish(opened, path, &settings.project_root).map_err(error)?;
             if let Some(diagnostic) = &mut content.diagnostic {
                 diagnostic.fixable &= snapshot.unsafe_reason.is_none();
             }
-            Ok::<_, (String, Option<String>)>((snapshot, content))
+            Ok::<_, (String, Option<String>)>((Some(snapshot), content))
         };
         let inspect =
             |(path, shown): &(PathBuf, String), repair: bool, known_clean: Option<&[u8]>| {
@@ -281,10 +312,10 @@ fn run_internal(
                     }
                     return Ok((None, content));
                 }
-                read(path, shown).map(|(snapshot, content)| (Some(snapshot), content))
+                read(path, shown)
             };
         let inspected = map_files(&mut paths, |path| inspect(path, command == "fix", None));
-        let mut files: Vec<(_, (filesystem::Snapshot, analysis::Inspection))> =
+        let mut files: Vec<(_, (Option<filesystem::Snapshot>, analysis::Inspection))> =
             Vec::with_capacity(if command == "fix" { paths.len() } else { 0 });
         let mut targets = HashSet::new();
         for (path, file) in paths.iter().zip(inspected) {
@@ -309,7 +340,7 @@ fn run_internal(
                     .for_each(|d| d.fixable &= snapshot.unsafe_reason.is_none());
             }
             result.checked += 1;
-            if let Some(snapshot) = snapshot {
+            if command == "fix" {
                 files.push((path, (snapshot, content)));
             } else {
                 result.diagnostics.extend(content.diagnostic);
@@ -319,76 +350,124 @@ fn run_internal(
             return Ok(());
         }
         let cancelled = AtomicBool::new(false);
-        let repaired = map_files(&mut files, |((path, _), (snapshot, content))| {
-            if cancelled.load(Ordering::Relaxed) {
-                return Ok(None);
+        // Stage a batch of repairs, flush once, then publish it; a preview needs one pass.
+        let mut repaired = Vec::new();
+        let batch_size = if filesystem::DEFERRED {
+            1024
+        } else {
+            files.len().max(1)
+        };
+        for batch in files.chunks_mut(batch_size) {
+            if repaired.iter().any(Result::is_err) {
+                break;
             }
-            let Some(diagnostic) = &mut content.diagnostic else {
-                return Ok(None);
-            };
-            if !matches!(diagnostic.code.as_str(), "LMH001" | "LMH004") {
-                return Ok(None);
-            }
-            if diagnostic.code == "LMH001" && content.edit.is_none() {
-                return Ok(None);
-            }
-            let repair = match (&snapshot.unsafe_reason, &content.edit) {
-                (Some(reason), _) => Err(RepairError::Unsafe(reason.clone())),
-                (None, Some(edit)) => {
-                    let bytes = edit.apply(&snapshot.bytes);
-                    if preview {
-                        filesystem::is_current(path, snapshot, &settings.project_root)
-                            .map_err(RepairError::Io)
-                            .and_then(|current| {
-                                if !current {
-                                    return Err(RepairError::Unsafe(
-                                        "repair target changed before writing".into(),
-                                    ));
-                                }
-                                unified_diff(
-                                    path,
-                                    &diff_project_root,
-                                    &cwd,
-                                    &canonical_cwd,
-                                    &snapshot.bytes,
-                                    &bytes,
-                                )
-                                .map_err(RepairError::Unsafe)
-                            })
-                    } else {
-                        filesystem::replace(path, snapshot, &bytes, &settings.project_root).map(
-                            |()| {
-                                snapshot.bytes = bytes;
-                                Vec::new()
-                            },
-                        )
+            for commit in [false, true] {
+                if commit {
+                    if preview || !filesystem::DEFERRED {
+                        break;
+                    }
+                    // Staged repairs of a failed pass still publish, as completed writes did.
+                    cancelled.store(false, Ordering::Relaxed);
+                    if let Some(staged) = batch
+                        .iter()
+                        .find_map(|(_, (file, _))| file.as_ref()?.staged.as_ref())
+                        && let Err(error) = filesystem::barrier(staged)
+                    {
+                        cancelled.store(true, Ordering::Relaxed);
+                        repaired.push(Err((error.to_string(), None)));
                     }
                 }
-                (None, None) => Err(RepairError::Unsafe(
-                    "copyright bytes cannot be repaired safely".into(),
-                )),
-            };
-            match repair {
-                Ok(patch) => {
-                    if preview && patch.is_empty() {
+                repaired.extend(map_files(batch, |((path, _), (snapshot, content))| {
+                    if cancelled.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    let changed = diagnostic.path.clone();
-                    content.diagnostic = None;
-                    return Ok(Some((changed, patch)));
-                }
-                Err(RepairError::Unsafe(reason)) => {
-                    diagnostic.code = "LMH008".into();
-                    diagnostic.message = reason;
-                    diagnostic.fixable = false;
-                }
-                Err(RepairError::Io(error)) => {
-                    cancelled.store(true, Ordering::Relaxed);
-                    return Err((error.to_string(), Some(diagnostic.path.clone())));
-                }
+                    let Some(diagnostic) = &mut content.diagnostic else {
+                        return Ok(None);
+                    };
+                    if !matches!(diagnostic.code.as_str(), "LMH001" | "LMH004") {
+                        return Ok(None);
+                    }
+                    if diagnostic.code == "LMH001" && content.edit.is_none() {
+                        return Ok(None);
+                    }
+                    let Some(snapshot) = snapshot else {
+                        return Ok(None);
+                    };
+                    let repair = match (&snapshot.unsafe_reason, &content.edit) {
+                        (Some(reason), _) => Err(RepairError::Unsafe(reason.clone())),
+                        (None, Some(edit)) => {
+                            let bytes = edit.apply(&snapshot.bytes);
+                            if preview {
+                                filesystem::is_current(path, snapshot, &settings.project_root)
+                                    .map_err(RepairError::Io)
+                                    .and_then(|current| {
+                                        if !current {
+                                            return Err(RepairError::Unsafe(
+                                                "repair target changed before writing".into(),
+                                            ));
+                                        }
+                                        unified_diff(
+                                            path,
+                                            &diff_project_root,
+                                            &cwd,
+                                            &canonical_cwd,
+                                            &snapshot.bytes,
+                                            &bytes,
+                                        )
+                                        .map_err(RepairError::Unsafe)
+                                    })
+                            } else if !filesystem::DEFERRED {
+                                filesystem::replace(path, snapshot, &bytes, &settings.project_root)
+                                    .map(|()| {
+                                        snapshot.bytes = bytes;
+                                        Vec::new()
+                                    })
+                            } else if !commit {
+                                filesystem::stage(path, snapshot, &bytes, &settings.project_root)
+                                    .map(|staged| {
+                                        snapshot.staged = staged;
+                                        Vec::new()
+                                    })
+                            } else if let Some(staged) = snapshot.staged.take() {
+                                filesystem::commit(path, snapshot, staged, &settings.project_root)
+                                    .map(|()| {
+                                        snapshot.bytes = bytes;
+                                        Vec::new()
+                                    })
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        (None, None) => Err(RepairError::Unsafe(
+                            "copyright bytes cannot be repaired safely".into(),
+                        )),
+                    };
+                    match repair {
+                        Ok(patch) => {
+                            if !preview && !commit && snapshot.staged.is_some() {
+                                return Ok(None);
+                            }
+                            if preview && patch.is_empty() {
+                                return Ok(None);
+                            }
+                            let changed = diagnostic.path.clone();
+                            content.diagnostic = None;
+                            return Ok(Some((changed, patch)));
+                        }
+                        Err(RepairError::Unsafe(reason)) => {
+                            diagnostic.code = "LMH008".into();
+                            diagnostic.message = reason;
+                            diagnostic.fixable = false;
+                        }
+                        Err(RepairError::Io(error)) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            return Err((error.to_string(), Some(diagnostic.path.clone())));
+                        }
+                    }
+                    Ok(None)
+                }));
             }
-            Ok(None)
-        });
+        }
         let mut error = None;
         let mut patches = Vec::new();
         // Join all workers before reporting an error: in-flight writes may have completed.
@@ -416,10 +495,10 @@ fn run_internal(
         // Keep unsafe findings; otherwise report the files as they stand after repair.
         result.diagnostics.clear();
         let diagnostics = map_files(&mut files, |(path, (snapshot, content))| {
-            let known_clean = content
-                .diagnostic
-                .is_none()
-                .then_some(snapshot.bytes.as_slice());
+            let known_clean = snapshot
+                .as_ref()
+                .filter(|_| content.diagnostic.is_none())
+                .map(|snapshot| snapshot.bytes.as_slice());
             match &content.diagnostic {
                 Some(d) if d.code == "LMH008" => Ok(Some(d.clone())),
                 _ => inspect(path, false, known_clean).map(|(_, content)| content.diagnostic),
@@ -468,10 +547,12 @@ fn render(
     languages: Option<&str>,
     diff: &[u8],
 ) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
+    // Large reports would otherwise cost several write syscalls per line.
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
     if format == OutputFormat::Json {
         serde_json::to_writer(&mut stdout, result)?;
-        return writeln!(stdout);
+        writeln!(stdout)?;
+        return stdout.flush();
     }
     stdout.write_all(diff)?;
     if !result.changed.is_empty() {
@@ -480,7 +561,8 @@ fn render(
             writeln!(stdout, "- {path}")?;
         }
     }
-    let mut stderr = io::stderr().lock();
+    stdout.flush()?;
+    let mut stderr = io::BufWriter::new(io::stderr().lock());
     if let Some(error) = &result.error {
         let path = error
             .path
@@ -518,7 +600,7 @@ fn render(
     {
         writeln!(stderr, "\nExpected header:\n\n{header}")?;
     }
-    Ok(())
+    stderr.flush()
 }
 
 pub fn main_entry() -> i32 {
@@ -557,7 +639,7 @@ pub fn main_entry() -> i32 {
             let mut result = run_internal(
                 &settings,
                 args.command.name(),
-                chrono::Local::now().year(),
+                local_year(),
                 options.diff.then_some(&mut diff),
             );
             if result.expected_header.is_none() && result.error.is_some() {
@@ -605,6 +687,12 @@ pub fn main_entry() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_year_matches_chrono() {
+        use chrono::Datelike;
+        assert_eq!(local_year(), chrono::Local::now().year());
+    }
 
     #[test]
     fn cached_paths_preserve_relative_absolute_and_parent_components() {
